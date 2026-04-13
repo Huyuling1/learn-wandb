@@ -40,7 +40,7 @@ def set_seed(seed):
 
 def build_dataset(num_samples, noise_std):
     x = torch.linspace(-2 * math.pi, 2 * math.pi, steps=num_samples).unsqueeze(1)
-    clean_y = torch.sin(x)
+    clean_y = torch.sin(x) + 0.35 * torch.sin(3 * x) + 0.1 * torch.cos(5 * x)
     noisy_y = clean_y + torch.randn_like(clean_y) * noise_std
     return x, noisy_y, clean_y
 
@@ -89,7 +89,7 @@ def build_runtime_config(args):
     config = vars(args).copy()
     config["project"] = resolved_project
     config["model"] = "mlp_regressor"
-    config["target_function"] = "sin(x)"
+    config["target_function"] = "sin(x) + 0.35*sin(3x) + 0.1*cos(5x)"
     config["git_commit_hash"] = git_commit_hash
     run = wandb.init(project=resolved_project, name=args.run_name, config=config)
 
