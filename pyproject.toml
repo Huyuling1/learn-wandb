@@ -1,0 +1,15 @@
+[project]
+name = "learn-wandb-project1"
+version = "0.1.0"
+description = "Minimal wandb example for fitting a noisy sine curve with PyTorch."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.2",
+    "wandb>=0.19",
+    "numpy>=1.24",
+    "pyyaml>=6.0",
+]
+
+[tool.uv]
+package = false

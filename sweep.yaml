@@ -1,0 +1,21 @@
+program: train_noisy_sin.py
+method: bayes
+metric:
+  name: best/val_loss
+  goal: minimize
+parameters:
+  lr:
+    min: 0.0001
+    max: 0.01
+  hidden_dim:
+    values: [32, 64, 128]
+  layers:
+    values: [2, 3, 4]
+  batch_size:
+    values: [32, 64, 128]
+  weight_decay:
+    values: [0.0, 0.0001, 0.001]
+  noise_std:
+    values: [0.1, 0.15, 0.2]
+  epochs:
+    value: 300
