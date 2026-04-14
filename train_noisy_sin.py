@@ -2,6 +2,7 @@ import argparse
 import math
 import random
 import subprocess
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -53,6 +54,66 @@ def build_model(hidden_dim, layers):
     return nn.Sequential(*modules)
 
 
+def summarize_tensor(name, tensor):
+    flat = tensor.detach().reshape(-1).float()
+    return {
+        f"{name}/mean": flat.mean().item(),
+        f"{name}/std": flat.std(unbiased=False).item(),
+        f"{name}/min": flat.min().item(),
+        f"{name}/max": flat.max().item(),
+    }
+
+
+def model_stats(model):
+    total_params = sum(param.numel() for param in model.parameters())
+    trainable_params = sum(param.numel() for param in model.parameters() if param.requires_grad)
+    layer_count = sum(1 for module in model.modules() if isinstance(module, nn.Linear))
+    return {
+        "model/total_params": total_params,
+        "model/trainable_params": trainable_params,
+        "model/linear_layers": layer_count,
+    }
+
+
+def parameter_l2_norm(model):
+    total = 0.0
+    for param in model.parameters():
+        total += param.detach().pow(2).sum().item()
+    return total**0.5
+
+
+def gradient_l2_norm(model):
+    total = 0.0
+    for param in model.parameters():
+        if param.grad is not None:
+            total += param.grad.detach().pow(2).sum().item()
+    return total**0.5
+
+
+def max_gradient_abs(model):
+    max_abs = 0.0
+    for param in model.parameters():
+        if param.grad is not None:
+            max_abs = max(max_abs, param.grad.detach().abs().max().item())
+    return max_abs
+
+
+def resolve_device_info(device):
+    if device.startswith("cuda") and torch.cuda.is_available():
+        index = torch.cuda.current_device() if ":" not in device else int(device.split(":", 1)[1])
+        props = torch.cuda.get_device_properties(index)
+        return {
+            "device/type": "cuda",
+            "device/name": props.name,
+            "device/total_memory_mb": round(props.total_memory / (1024**2), 2),
+            "device/cuda_version": torch.version.cuda,
+        }
+    return {
+        "device/type": "cpu",
+        "device/name": "cpu",
+    }
+
+
 def evaluate(model, loss_fn, loader, device):
     model.eval()
     total_loss = 0.0
@@ -82,16 +143,34 @@ def get_git_commit_hash():
     return result.stdout.strip() or None
 
 
+def get_git_status():
+    try:
+        result = subprocess.run(
+            ["git", "status", "--short"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    return result.stdout.strip() or None
+
+
 def build_runtime_config(args):
     git_commit_hash = get_git_commit_hash()
-    resolved_project = args.project or git_commit_hash
+    resolved_project = args.project or git_commit_hash or "learn-wandb-project1"
+    git_status = get_git_status()
 
     config = vars(args).copy()
     config["project"] = resolved_project
     config["model"] = "mlp_regressor"
     config["target_function"] = "sin(x) + 0.35*sin(3x) + 0.1*cos(5x)"
     config["git_commit_hash"] = git_commit_hash
+    config["git_dirty"] = bool(git_status)
+    config["working_directory"] = str(Path.cwd())
     run = wandb.init(project=resolved_project, name=args.run_name, config=config)
+    if git_status:
+        run.summary["git/status"] = git_status
 
     runtime = dict(run.config)
     runtime["device"] = args.device
@@ -125,14 +204,30 @@ def train(runtime):
     )
     loss_fn = nn.MSELoss()
     wandb.watch(model, log="gradients", log_freq=50)
+    wandb.config.update(
+        {
+            **model_stats(model),
+            **resolve_device_info(runtime["device"]),
+            **summarize_tensor("data/train_x", train_x),
+            **summarize_tensor("data/train_y", train_y),
+            **summarize_tensor("data/val_x", val_x),
+            **summarize_tensor("data/val_y", val_y),
+        },
+        allow_val_change=True,
+    )
 
     best_val_loss = float("inf")
     best_epoch = -1
+    best_clean_mse = float("inf")
+    best_snapshot = None
 
     for epoch in range(1, runtime["epochs"] + 1):
         model.train()
         running_loss = 0.0
         sample_count = 0
+        epoch_grad_norm_sum = 0.0
+        epoch_grad_max = 0.0
+        update_count = 0
 
         for xb, yb in train_loader:
             xb = xb.to(runtime["device"])
@@ -142,18 +237,37 @@ def train(runtime):
             preds = model(xb)
             loss = loss_fn(preds, yb)
             loss.backward()
+            grad_norm = gradient_l2_norm(model)
+            grad_abs_max = max_gradient_abs(model)
             optimizer.step()
 
             batch_size = xb.size(0)
             running_loss += loss.item() * batch_size
             sample_count += batch_size
+            epoch_grad_norm_sum += grad_norm
+            epoch_grad_max = max(epoch_grad_max, grad_abs_max)
+            update_count += 1
 
         train_loss = running_loss / sample_count
         val_loss = evaluate(model, loss_fn, val_loader, runtime["device"])
+        model.eval()
+        with torch.no_grad():
+            val_preds = model(val_x.to(runtime["device"])).cpu()
+            clean_mse = nn.functional.mse_loss(val_preds, val_clean_y).item()
+            noisy_mse = nn.functional.mse_loss(val_preds, val_y).item()
+            residuals = val_preds - val_clean_y
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             best_epoch = epoch
+            best_clean_mse = clean_mse
+            best_snapshot = {
+                "preds": val_preds.clone(),
+                "residuals": residuals.clone(),
+            }
+
+        avg_grad_norm = epoch_grad_norm_sum / max(update_count, 1)
+        param_norm = parameter_l2_norm(model)
 
         wandb.log(
             {
@@ -161,6 +275,19 @@ def train(runtime):
                 "train/loss": train_loss,
                 "val/loss": val_loss,
                 "best/val_loss": best_val_loss,
+                "best/clean_mse": best_clean_mse,
+                "val/clean_mse": clean_mse,
+                "val/noisy_mse": noisy_mse,
+                "train_vs_val/generalization_gap": val_loss - train_loss,
+                "optim/lr": optimizer.param_groups[0]["lr"],
+                "optim/avg_grad_norm": avg_grad_norm,
+                "optim/max_grad_abs": epoch_grad_max,
+                "model/param_norm": param_norm,
+                "predictions/mean": val_preds.mean().item(),
+                "predictions/std": val_preds.std(unbiased=False).item(),
+                "residuals/mean": residuals.mean().item(),
+                "residuals/std": residuals.std(unbiased=False).item(),
+                "residuals/max_abs": residuals.abs().max().item(),
                 "lr": optimizer.param_groups[0]["lr"],
             }
         )
@@ -168,30 +295,87 @@ def train(runtime):
         if epoch == 1 or epoch % 50 == 0 or epoch == runtime["epochs"]:
             print(
                 f"epoch={epoch:04d} train_loss={train_loss:.6f} "
-                f"val_loss={val_loss:.6f} best_val_loss={best_val_loss:.6f}"
+                f"val_loss={val_loss:.6f} clean_mse={clean_mse:.6f} "
+                f"best_val_loss={best_val_loss:.6f} grad_norm={avg_grad_norm:.6f}"
             )
 
     model.eval()
-    with torch.no_grad():
-        val_preds = model(val_x.to(runtime["device"])).cpu()
-        clean_mse = nn.functional.mse_loss(val_preds, val_clean_y).item()
+    if best_snapshot is None:
+        with torch.no_grad():
+            val_preds = model(val_x.to(runtime["device"])).cpu()
+        best_snapshot = {
+            "preds": val_preds,
+            "residuals": val_preds - val_clean_y,
+        }
 
     wandb.summary["best_epoch"] = best_epoch
     wandb.summary["best_val_loss"] = best_val_loss
-    wandb.summary["val_clean_mse"] = clean_mse
+    wandb.summary["best_clean_mse"] = best_clean_mse
+    wandb.summary["final_param_norm"] = parameter_l2_norm(model)
 
     artifact_table = wandb.Table(
         data=[
             [x.item(), noisy.item(), clean.item(), pred.item()]
-            for x, noisy, clean, pred in zip(val_x, val_y, val_clean_y, val_preds)
+            for x, noisy, clean, pred in zip(val_x, val_y, val_clean_y, best_snapshot["preds"])
         ],
         columns=["x", "noisy_target", "clean_target", "prediction"],
     )
-    wandb.log({"val/predictions": artifact_table})
+    residual_table = wandb.Table(
+        data=[
+            [x.item(), residual.item(), abs(residual).item()]
+            for x, residual in zip(val_x, best_snapshot["residuals"])
+        ],
+        columns=["x", "residual", "abs_residual"],
+    )
+    prediction_series = [
+        [x.item(), noisy.item(), clean.item(), pred.item(), residual.item()]
+        for x, noisy, clean, pred, residual in zip(
+            val_x,
+            val_y,
+            val_clean_y,
+            best_snapshot["preds"],
+            best_snapshot["residuals"],
+        )
+    ]
+    prediction_series.sort(key=lambda row: row[0])
+    prediction_curve = wandb.Table(
+        data=prediction_series,
+        columns=["x", "noisy_target", "clean_target", "prediction", "residual"],
+    )
+    wandb.log(
+        {
+            "val/predictions": artifact_table,
+            "val/residuals": residual_table,
+            "charts/clean_target_curve": wandb.plot.line(
+                prediction_curve,
+                x="x",
+                y="clean_target",
+                title="Validation Clean Target",
+            ),
+            "charts/prediction_curve": wandb.plot.line(
+                prediction_curve,
+                x="x",
+                y="prediction",
+                title="Validation Predictions",
+            ),
+            "charts/noisy_target_curve": wandb.plot.line(
+                prediction_curve,
+                x="x",
+                y="noisy_target",
+                title="Validation Noisy Target",
+            ),
+            "charts/residual_curve": wandb.plot.line(
+                prediction_curve,
+                x="x",
+                y="residual",
+                title="Validation Residuals",
+            ),
+        }
+    )
     wandb.finish()
 
     print(f"Training finished. best_epoch={best_epoch}, best_val_loss={best_val_loss:.6f}")
-    print(f"Validation MSE against clean sin(x): {clean_mse:.6f}")
+    print(f"Best validation MSE against clean target: {best_clean_mse:.6f}")
 
 
 def main():

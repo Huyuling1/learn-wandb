@@ -27,13 +27,17 @@ uv run python train_noisy_sin.py --project learn-wandb-project1 --run-name basel
 如果当前目录在一个 git 仓库里，而且没有显式传 `--project`，脚本会默认把当前 `git commit hash` 作为 `wandb` project 名称。  
 如果当前目录不是 git 仓库，就回退到默认的 `learn-wandb-project1`。
 
-训练时会上传这些基础信息到 `wandb`：
+训练时会上传这些信息到 `wandb`：
 
 - 运行配置和超参数
-- 每个 epoch 的 `train/loss`、`val/loss`
-- `best/val_loss`
-- 最终 `best_epoch`
-- 验证集预测结果表
+- git commit hash、工作目录、是否 dirty
+- 数据分布统计：`train_x/train_y/val_x/val_y` 的均值、方差、极值
+- 模型信息：参数量、线性层数量、设备信息
+- 每个 epoch 的 `train/loss`、`val/loss`、`val/clean_mse`
+- 优化过程指标：学习率、平均梯度范数、最大梯度绝对值、参数范数、泛化差距
+- 预测与误差统计：预测均值/方差、残差均值/方差、最大绝对残差
+- 最终 summary：`best_epoch`、`best_val_loss`、`best_clean_mse`
+- 验证集预测表、残差表，以及预测曲线/残差曲线图
 
 ## Sweep
 
